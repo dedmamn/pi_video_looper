@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>pi_video_looper — remote management</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 1.5rem; max-width: 960px; margin-inline: auto; }
+  h1 { font-size: 1.25rem; }
+  .bar { display: flex; gap: .5rem; align-items: center; margin-bottom: 1rem; flex-wrap: wrap; }
+  input[type=password], input[type=text] { padding: .4rem; font-family: monospace; }
+  button { padding: .35rem .7rem; cursor: pointer; }
+  table { width: 100%; border-collapse: collapse; margin-bottom: 1rem; }
+  th, td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid #8884; font-size: .9rem; }
+  tr.selected { outline: 2px solid #06f; }
+  .dot { display: inline-block; width: .6em; height: .6em; border-radius: 50%; margin-right: .4em; }
+  .online { background: #2a2; }
+  .offline { background: #a22; }
+  #detail { border: 1px solid #8884; border-radius: 8px; padding: 1rem; display: none; }
+  #detail h2 { margin-top: 0; font-size: 1.1rem; }
+  .actions { display: flex; gap: .4rem; flex-wrap: wrap; margin-bottom: 1rem; }
+  textarea { width: 100%; min-height: 320px; font-family: monospace; font-size: .85rem; box-sizing: border-box; }
+  .msg { font-size: .85rem; opacity: .8; min-height: 1.2em; }
+  .muted { opacity: .6; }
+</style>
+</head>
+<body>
+
+<h1>pi_video_looper — remote management</h1>
+
+<div class="bar">
+  <label>Admin key: <input type="password" id="adminKey" placeholder="X-Admin-Key"></label>
+  <button id="saveKey">Save</button>
+  <button id="refresh">Refresh</button>
+  <span class="msg" id="topMsg"></span>
+</div>
+
+<table>
+  <thead>
+    <tr><th></th><th>Name</th><th>Device ID</th><th>Host</th><th>IP</th><th>Current file</th><th>Last seen</th></tr>
+  </thead>
+  <tbody id="deviceRows"></tbody>
+</table>
+
+<div id="detail">
+  <h2 id="detailTitle"></h2>
+  <div class="actions">
+    <button data-control="K_k">Skip ⏭</button>
+    <button data-control="K_b">Back ⏮</button>
+    <button data-control="K_SPACE">Pause/Resume ⏯</button>
+    <button data-control="K_s">Stop/Start ⏹</button>
+    <button data-system="restart_service">Restart service</button>
+    <button data-system="reboot">Reboot Pi</button>
+    <button data-system="shutdown">Shutdown Pi</button>
+    <button id="deleteDevice">Remove device</button>
+  </div>
+  <div class="msg" id="detailMsg"></div>
+  <h3>video_looper.ini</h3>
+  <div class="actions">
+    <button id="loadConfig">Load config</button>
+    <button id="saveConfig">Save config</button>
+    <label><input type="checkbox" id="restartOnSave"> restart service after save</label>
+  </div>
+  <textarea id="configText" placeholder="Click 'Load config' to fetch the current video_looper.ini"></textarea>
+</div>
+
+<script>
+const adminKeyInput = document.getElementById('adminKey');
+adminKeyInput.value = localStorage.getItem('admin_key') || '';
+document.getElementById('saveKey').onclick = () => {
+  localStorage.setItem('admin_key', adminKeyInput.value);
+  setMsg('topMsg', 'saved');
+  loadDevices();
+};
+
+let selectedDeviceId = null;
+
+function setMsg(id, text) {
+  const el = document.getElementById(id);
+  el.textContent = text;
+  if (text) setTimeout(() => { if (el.textContent === text) el.textContent = ''; }, 4000);
+}
+
+async function api(path, options = {}) {
+  const res = await fetch(path, {
+    ...options,
+    headers: {
+      'X-Admin-Key': localStorage.getItem('admin_key') || '',
+      'Content-Type': 'application/json',
+      ...(options.headers || {}),
+    },
+  });
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`${res.status}: ${detail}`);
+  }
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
+}
+
+function fmtSeconds(s) {
+  if (s == null) return '';
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  return `${d}d ${h}h ${m}m`;
+}
+
+async function loadDevices() {
+  try {
+    const devices = await api('/api/devices');
+    const rows = document.getElementById('deviceRows');
+    rows.innerHTML = '';
+    for (const d of devices) {
+      const tr = document.createElement('tr');
+      if (d.device_id === selectedDeviceId) tr.classList.add('selected');
+      const currentFile = d.playback_status && d.playback_status.current_movie || '';
+      tr.innerHTML = `
+        <td><span class="dot ${d.is_online ? 'online' : 'offline'}"></span></td>
+        <td>${d.name}</td>
+        <td class="muted">${d.device_id}</td>
+        <td>${d.hostname || ''}</td>
+        <td>${(d.ip_addresses || []).join(', ')}</td>
+        <td>${currentFile}</td>
+        <td class="muted">${d.last_seen ? new Date(d.last_seen).toLocaleString() : ''}</td>
+      `;
+      tr.onclick = () => selectDevice(d);
+      rows.appendChild(tr);
+    }
+    setMsg('topMsg', `${devices.length} device(s)`);
+  } catch (e) {
+    setMsg('topMsg', 'error: ' + e.message);
+  }
+}
+
+function selectDevice(d) {
+  selectedDeviceId = d.device_id;
+  document.getElementById('detail').style.display = 'block';
+  document.getElementById('detailTitle').textContent = `${d.name} (${d.device_id})`;
+  document.getElementById('configText').value = '';
+  loadDevices();
+}
+
+async function sendCommand(action, payload) {
+  if (!selectedDeviceId) return;
+  setMsg('detailMsg', 'sending...');
+  try {
+    const result = await api(`/api/devices/${selectedDeviceId}/commands`, {
+      method: 'POST',
+      body: JSON.stringify({ action, payload }),
+    });
+    setMsg('detailMsg', `${action}: ${result.success ? 'ok' : 'failed'} — ${result.result}`);
+  } catch (e) {
+    setMsg('detailMsg', 'error: ' + e.message);
+  }
+}
+
+document.querySelectorAll('[data-control]').forEach(btn => {
+  btn.onclick = () => sendCommand('control', { action: btn.dataset.control });
+});
+document.querySelectorAll('[data-system]').forEach(btn => {
+  btn.onclick = () => {
+    if (!confirm(`Really send "${btn.dataset.system}" to this device?`)) return;
+    sendCommand('system', { action: btn.dataset.system });
+  };
+});
+
+document.getElementById('deleteDevice').onclick = async () => {
+  if (!selectedDeviceId || !confirm('Remove this device from the server?')) return;
+  await api(`/api/devices/${selectedDeviceId}`, { method: 'DELETE' });
+  selectedDeviceId = null;
+  document.getElementById('detail').style.display = 'none';
+  loadDevices();
+};
+
+document.getElementById('loadConfig').onclick = async () => {
+  if (!selectedDeviceId) return;
+  setMsg('detailMsg', 'loading config...');
+  try {
+    const result = await api(`/api/devices/${selectedDeviceId}/config`);
+    document.getElementById('configText').value = result.success ? result.result : '';
+    setMsg('detailMsg', result.success ? 'loaded' : 'failed: ' + result.result);
+  } catch (e) {
+    setMsg('detailMsg', 'error: ' + e.message);
+  }
+};
+
+document.getElementById('saveConfig').onclick = async () => {
+  if (!selectedDeviceId) return;
+  if (!confirm('Overwrite video_looper.ini on this device?')) return;
+  setMsg('detailMsg', 'saving config...');
+  try {
+    const result = await api(`/api/devices/${selectedDeviceId}/config`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        content: document.getElementById('configText').value,
+        restart: document.getElementById('restartOnSave').checked,
+      }),
+    });
+    setMsg('detailMsg', result.success ? 'saved' : 'failed: ' + result.result);
+  } catch (e) {
+    setMsg('detailMsg', 'error: ' + e.message);
+  }
+};
+
+document.getElementById('refresh').onclick = loadDevices;
+loadDevices();
+setInterval(loadDevices, 5000);
+</script>
+</body>
+</html>

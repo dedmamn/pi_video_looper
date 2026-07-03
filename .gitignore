@@ -55,3 +55,9 @@ docs/_build/
 target/
 .idea/
 .DS_Store
+
+# server/ runtime artifacts
+server/.venv/
+server/.env
+server/data/*.db
+

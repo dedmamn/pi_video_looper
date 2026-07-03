@@ -6,6 +6,7 @@ import configparser
 import importlib
 import os
 import re
+import socket
 import subprocess
 import sys
 import signal
@@ -114,13 +115,26 @@ class VideoLooper:
         self._playbackStopped = not self._play_on_startup
         #used for not waiting the first time
         self._firstStart = True
+        # current movie, kept up to date for the remote status reporting below
+        self._current_movie = None
 
         # start keyboard handler thread:
         # Event handling for key press, if keyboard control is enabled
         if self._keyboard_control:
             self._keyboard_thread = threading.Thread(target=self._handle_keyboard_shortcuts, daemon=True)
             self._keyboard_thread.start()
-        
+
+        # Remote management support: a local control socket that the
+        # remote_agent process forwards commands from the management server
+        # through, and a status file it reads for heartbeat reporting.
+        self._remote_enabled = self._config.getboolean('remote', 'enabled', fallback=False)
+        if self._remote_enabled:
+            self._control_socket_path = self._config.get('remote', 'control_socket_path', fallback='/run/video_looper/control.sock')
+            self._status_file = self._config.get('remote', 'status_file', fallback='/run/video_looper/status.json')
+            self._status_interval = self._config.getint('remote', 'status_interval', fallback=2)
+            threading.Thread(target=self._handle_remote_control_socket, daemon=True).start()
+            threading.Thread(target=self._handle_status_writer, daemon=True).start()
+
         pinMapSetting = self._config.get('control', 'gpio_pin_map', raw=True)
         self._gpioPinMode = self._config.getboolean('control', 'gpio_pin_mode')
 
@@ -501,18 +515,12 @@ class VideoLooper:
                     self._print("i was pressed. previous chapter...")
                     self._player.sendKey("i")
     
-    def _handle_gpio_control(self, pin):
-        if self._pinMap is None:
-            return
-        
-        if self._gpio_control_disabled_while_playback and self._player.is_playing():
-            self._print("gpio control disabled while playback is running")
-            return
-        
-        action = self._pinMap[str(pin)]
-
-        self._print(f"pin {pin} triggered: {action}")
-        
+    def _handle_action(self, action):
+        """Execute an action from the shared control vocabulary (also used by
+        gpio_pin_map): a keyboard command constant, an ".m3u" playlist path,
+        a movie filename/title, or a relative ("+n"/"-n") or absolute index.
+        Used by GPIO control and by the remote control socket.
+        """
         if action in ['K_ESCAPE', 'K_k', 'K_s', 'K_SPACE', 'K_p', 'K_b', 'K_o', 'K_i']:
             pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=getattr(pygame, action, None)))
         elif ".m3u" in action:
@@ -524,7 +532,87 @@ class VideoLooper:
             self._playlist.set_next(action) # type: ignore
             self._player.stop(3)
             self._playbackStopped = False
-    
+
+    def _handle_gpio_control(self, pin):
+        if self._pinMap is None:
+            return
+
+        if self._gpio_control_disabled_while_playback and self._player.is_playing():
+            self._print("gpio control disabled while playback is running")
+            return
+
+        action = self._pinMap[str(pin)]
+
+        self._print(f"pin {pin} triggered: {action}")
+
+        self._handle_action(action)
+
+    def _handle_remote_control_socket(self):
+        """Listen on a local Unix domain socket for actions forwarded by the
+        remote_agent process (which receives them from the management
+        server), and dispatch them the same way GPIO/keyboard commands are.
+        """
+        sock_dir = os.path.dirname(self._control_socket_path)
+        if sock_dir:
+            os.makedirs(sock_dir, exist_ok=True)
+        if os.path.exists(self._control_socket_path):
+            os.remove(self._control_socket_path)
+
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(self._control_socket_path)
+        server.listen(1)
+        server.settimeout(1.0)
+        self._print(f"remote control socket listening on {self._control_socket_path}")
+
+        try:
+            while self._running:
+                try:
+                    conn, _ = server.accept()
+                except socket.timeout:
+                    continue
+                with conn:
+                    data = conn.recv(4096)
+                    action = data.decode('utf-8').strip() if data else ''
+                    if not action:
+                        continue
+                    try:
+                        self._handle_action(action)
+                        conn.sendall(b'OK\n')
+                    except Exception as e:
+                        self._print(f"remote control action {action!r} failed: {e}")
+                        conn.sendall(f'ERR {e}\n'.encode('utf-8'))
+        finally:
+            server.close()
+            if os.path.exists(self._control_socket_path):
+                os.remove(self._control_socket_path)
+
+    def _handle_status_writer(self):
+        """Periodically write the current playback state to a JSON file that
+        the remote_agent process reads to build heartbeat reports.
+        """
+        status_dir = os.path.dirname(self._status_file)
+        if status_dir:
+            os.makedirs(status_dir, exist_ok=True)
+
+        while self._running:
+            movie = self._current_movie
+            status = {
+                'timestamp': datetime.now().isoformat(),
+                'current_movie': str(movie) if movie is not None else None,
+                'current_file': movie.target if movie is not None else None,
+                'playlist_length': self._playlist.length() if self._playlist is not None else 0,
+                'playback_stopped': self._playbackStopped,
+                'is_playing': self._player.is_playing() if self._player is not None else False,
+            }
+            try:
+                tmp_path = f"{self._status_file}.tmp"
+                with open(tmp_path, 'w') as f:
+                    json.dump(status, f)
+                os.replace(tmp_path, self._status_file)
+            except OSError as e:
+                self._print(f"failed to write status file: {e}")
+            time.sleep(self._status_interval)
+
     def _gpio_setup(self):
         if self._pinMap is None:
             return
@@ -542,6 +630,7 @@ class VideoLooper:
         self._prepare_to_run_playlist(self._playlist)
         self._set_hardware_volume()
         movie = self._playlist.get_next()
+        self._current_movie = movie
         # Main loop to play videos in the playlist and listen for file changes.
         while self._running:
             # Load and play a new movie if nothing is playing.
@@ -564,6 +653,7 @@ class VideoLooper:
                         movie = self._playlist.get_next()
                         
                     movie.was_played() # type: ignore
+                    self._current_movie = movie
 
                     if self._wait_time > 0 and not self._firstStart:
                         if(self._datetime_display):
