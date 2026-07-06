@@ -16,6 +16,7 @@ Usage: python3 -u -m Adafruit_Video_Looper.remote_agent [config_path]
 """
 import asyncio
 import configparser
+import hashlib
 import json
 import os
 import shutil
@@ -23,6 +24,9 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 import websockets
 
@@ -41,6 +45,48 @@ def _local_ip_addresses():
     except socket.gaierror:
         pass
     return sorted(addresses)
+
+
+def _derive_api_url(server_url):
+    """Turn the agent's WebSocket URL (ws://host:port/ws/agent) into the
+    server's plain HTTP(S) base URL (http://host:port), used for pairing and
+    media sync requests. Only used when [remote] api_url is left empty.
+    """
+    if server_url.startswith('wss://'):
+        base = 'https://' + server_url[len('wss://'):]
+    elif server_url.startswith('ws://'):
+        base = 'http://' + server_url[len('ws://'):]
+    else:
+        base = server_url
+    parsed = urllib.parse.urlsplit(base)
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, '', '', ''))
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _http_get_json(url, timeout=10):
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+
+def _http_post_json(url, body, timeout=10):
+    data = json.dumps(body).encode('utf-8')
+    request = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json'}, method='POST')
+    with urllib.request.urlopen(request, timeout=timeout) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+
+def _http_download(url, dest_path, timeout=60):
+    tmp_path = f"{dest_path}.part"
+    with urllib.request.urlopen(url, timeout=timeout) as resp, open(tmp_path, 'wb') as f:
+        shutil.copyfileobj(resp, f)
+    os.replace(tmp_path, dest_path)
 
 
 class RemoteAgent:
@@ -63,11 +109,16 @@ class RemoteAgent:
         self._enabled = config.getboolean('remote', 'enabled', fallback=False)
         self._server_url = config.get('remote', 'server_url', fallback='').rstrip('/')
         self._enrollment_token = config.get('remote', 'enrollment_token', fallback='')
+        self._pairing_mode = config.getboolean('remote', 'pairing_mode', fallback=False)
         self._device_name = config.get('remote', 'device_name', fallback='') or socket.gethostname()
         self._heartbeat_interval = config.getint('remote', 'heartbeat_interval', fallback=15)
         self._control_socket_path = config.get('remote', 'control_socket_path', fallback='/run/video_looper/control.sock')
         self._status_file = config.get('remote', 'status_file', fallback='/run/video_looper/status.json')
         self._state_file = config.get('remote', 'state_file', fallback='/etc/video_looper/agent_state.json')
+        self._api_url = config.get('remote', 'api_url', fallback='').rstrip('/') or (
+            _derive_api_url(self._server_url) if self._server_url else '')
+        self._media_dir = config.get('remote', 'media_dir', fallback='')
+        self._media_sync_interval = config.getint('remote', 'media_sync_interval', fallback=300)
 
     # -- local state (device_id/device_token issued by the server) --------
 
@@ -119,6 +170,61 @@ class RemoteAgent:
             'playback': self._read_playback_status(),
         }
 
+    # -- media sync ----------------------------------------------------
+
+    def _sync_media(self):
+        """Download files assigned to this device that are missing/changed,
+        and (in "replace" mode) remove local files no longer assigned.
+        Runs synchronously in a worker thread; called periodically and on
+        an explicit sync_media command. Returns a short human-readable
+        summary, or None if there was nothing to do.
+        """
+        if not self._media_dir:
+            raise RuntimeError('[remote] media_dir is not configured')
+        state = self._load_state()
+        device_id = state.get('device_id')
+        device_token = state.get('device_token')
+        if not (device_id and device_token):
+            raise RuntimeError('device is not enrolled yet')
+
+        manifest_url = f"{self._api_url}/api/media/manifest?device_id={device_id}&device_token={device_token}"
+        manifest = _http_get_json(manifest_url)
+        wanted = {f['filename']: f for f in manifest.get('files', [])}
+
+        os.makedirs(self._media_dir, exist_ok=True)
+        existing = set(os.listdir(self._media_dir))
+
+        downloaded = 0
+        for filename, info in wanted.items():
+            local_path = os.path.join(self._media_dir, filename)
+            if os.path.exists(local_path) and _sha256_file(local_path) == info['sha256']:
+                continue
+            self._print(f"downloading {filename}")
+            _http_download(f"{self._api_url}{info['download_url']}", local_path)
+            downloaded += 1
+
+        removed = 0
+        if manifest.get('mode', 'replace') == 'replace':
+            for filename in existing:
+                if filename not in wanted:
+                    os.remove(os.path.join(self._media_dir, filename))
+                    removed += 1
+
+        return f"{downloaded} downloaded, {removed} removed"
+
+    async def _media_sync_loop(self):
+        if not self._media_dir:
+            return
+        loop = asyncio.get_event_loop()
+        while True:
+            try:
+                result = await loop.run_in_executor(None, self._sync_media)
+                if result:
+                    self._print(f"media sync: {result}")
+            except Exception as e:
+                self._print(f"media sync failed: {e}")
+            await asyncio.sleep(self._media_sync_interval)
+
     # -- command execution ----------------------------------------------
 
     def _send_control_action(self, action):
@@ -160,6 +266,10 @@ class RemoteAgent:
                 with open(self._config_path) as f:
                     return True, f.read()
 
+            if action == 'sync_media':
+                result = self._sync_media()
+                return True, result or 'already up to date'
+
             if action == 'config_set':
                 content = payload.get('content')
                 if content is None:
@@ -181,6 +291,43 @@ class RemoteAgent:
             return False, str(e)
 
     # -- connection handling ----------------------------------------------
+
+    async def _pair_with_server(self):
+        """Alternative to the shared enrollment_token: ask the server for a
+        pairing code, show it (log + on-screen via video_looper), and poll
+        until an admin approves it in the dashboard. On success the usual
+        device_id/device_token are cached exactly as the enrollment_token
+        flow would produce them.
+        """
+        if not self._api_url:
+            raise RuntimeError('no [remote] api_url (or server_url to derive it from) configured')
+
+        loop = asyncio.get_event_loop()
+        pairing = await loop.run_in_executor(
+            None, _http_post_json, f"{self._api_url}/api/pairing/request", {'name': self._device_name})
+        pairing_id = pairing['pairing_id']
+        code = pairing['code']
+        expires_in = pairing.get('expires_in', 600)
+
+        message = f"Pairing code: {code}"
+        self._print(f"=== {message} === approve it on the management server dashboard (expires in {expires_in}s)")
+        try:
+            await loop.run_in_executor(None, self._send_control_action, f"MSG:{message}")
+        except OSError:
+            pass  # best-effort - video_looper might not be up yet
+
+        deadline = time.monotonic() + expires_in
+        while time.monotonic() < deadline:
+            await asyncio.sleep(3)
+            status = await loop.run_in_executor(
+                None, _http_get_json, f"{self._api_url}/api/pairing/{pairing_id}/status")
+            if status['status'] == 'approved':
+                self._save_state({'device_id': status['device_id'], 'device_token': status['device_token']})
+                self._print('pairing approved, enrolled with the management server')
+                return
+            if status['status'] in ('denied', 'expired'):
+                raise RuntimeError(f"pairing request was {status['status']}")
+        raise RuntimeError('pairing code expired before it was approved')
 
     async def _authenticate(self, ws):
         state = self._load_state()
@@ -238,14 +385,21 @@ class RemoteAgent:
             self._print('no [remote] server_url configured, cannot connect')
             await asyncio.sleep(30)
             return
+
+        state = self._load_state()
+        if not (state.get('device_id') and state.get('device_token')) and self._pairing_mode:
+            await self._pair_with_server()
+
         self._print(f"connecting to {self._server_url}")
         async with websockets.connect(self._server_url, ping_interval=20, ping_timeout=20) as ws:
             await self._authenticate(ws)
             heartbeat_task = asyncio.ensure_future(self._heartbeat_loop(ws))
+            media_task = asyncio.ensure_future(self._media_sync_loop())
             try:
                 await self._command_loop(ws)
             finally:
                 heartbeat_task.cancel()
+                media_task.cancel()
 
     async def run(self):
         while True:

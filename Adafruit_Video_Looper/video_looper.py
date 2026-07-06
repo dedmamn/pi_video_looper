@@ -572,14 +572,17 @@ class VideoLooper:
                     continue
                 with conn:
                     data = conn.recv(4096)
-                    action = data.decode('utf-8').strip() if data else ''
-                    if not action:
+                    text = data.decode('utf-8').strip() if data else ''
+                    if not text:
                         continue
                     try:
-                        self._handle_action(action)
+                        if text.startswith('MSG:'):
+                            self.display_message(text[len('MSG:'):])
+                        else:
+                            self._handle_action(text)
                         conn.sendall(b'OK\n')
                     except Exception as e:
-                        self._print(f"remote control action {action!r} failed: {e}")
+                        self._print(f"remote control command {text!r} failed: {e}")
                         conn.sendall(f'ERR {e}\n'.encode('utf-8'))
         finally:
             server.close()

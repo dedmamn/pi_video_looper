@@ -23,6 +23,11 @@
   textarea { width: 100%; min-height: 320px; font-family: monospace; font-size: .85rem; box-sizing: border-box; }
   .msg { font-size: .85rem; opacity: .8; min-height: 1.2em; }
   .muted { opacity: .6; }
+  section { margin-bottom: 2rem; }
+  h2 { font-size: 1.05rem; }
+  .media-list { display: flex; flex-direction: column; gap: .3rem; max-height: 200px; overflow-y: auto; border: 1px solid #8884; border-radius: 6px; padding: .5rem; margin-bottom: .5rem; }
+  .media-list label { display: flex; gap: .5rem; align-items: center; font-size: .85rem; }
+  select { padding: .3rem; }
 </style>
 </head>
 <body>
@@ -36,12 +41,23 @@
   <span class="msg" id="topMsg"></span>
 </div>
 
-<table>
-  <thead>
-    <tr><th></th><th>Name</th><th>Device ID</th><th>Host</th><th>IP</th><th>Current file</th><th>Last seen</th></tr>
-  </thead>
-  <tbody id="deviceRows"></tbody>
-</table>
+<section id="pairingSection" style="display:none">
+  <h2>Pending pairing requests</h2>
+  <table>
+    <thead><tr><th>Code</th><th>Name hint</th><th>Requested</th><th>Expires</th><th></th></tr></thead>
+    <tbody id="pairingRows"></tbody>
+  </table>
+</section>
+
+<section>
+  <h2>Devices</h2>
+  <table>
+    <thead>
+      <tr><th></th><th>Name</th><th>Device ID</th><th>Host</th><th>IP</th><th>Current file</th><th>Last seen</th></tr>
+    </thead>
+    <tbody id="deviceRows"></tbody>
+  </table>
+</section>
 
 <div id="detail">
   <h2 id="detailTitle"></h2>
@@ -56,6 +72,20 @@
     <button id="deleteDevice">Remove device</button>
   </div>
   <div class="msg" id="detailMsg"></div>
+
+  <h3>Assigned media</h3>
+  <div class="media-list" id="deviceMediaList"></div>
+  <div class="actions">
+    <label>Mode:
+      <select id="mediaMode">
+        <option value="replace">replace (remove anything not assigned)</option>
+        <option value="add">add (only add, never remove)</option>
+      </select>
+    </label>
+    <button id="saveMediaAssignment">Save assignment</button>
+    <button id="syncMediaNow">Sync now</button>
+  </div>
+
   <h3>video_looper.ini</h3>
   <div class="actions">
     <button id="loadConfig">Load config</button>
@@ -64,6 +94,18 @@
   </div>
   <textarea id="configText" placeholder="Click 'Load config' to fetch the current video_looper.ini"></textarea>
 </div>
+
+<section>
+  <h2>Media library</h2>
+  <div class="actions">
+    <input type="file" id="mediaUploadInput">
+    <button id="mediaUploadBtn">Upload</button>
+  </div>
+  <table>
+    <thead><tr><th>Filename</th><th>Size</th><th>Uploaded</th><th></th></tr></thead>
+    <tbody id="mediaLibraryRows"></tbody>
+  </table>
+</section>
 
 <script>
 const adminKeyInput = document.getElementById('adminKey');
@@ -132,12 +174,110 @@ async function loadDevices() {
   }
 }
 
+let mediaLibrary = [];
+let selectedDeviceMediaIds = [];
+
 function selectDevice(d) {
   selectedDeviceId = d.device_id;
+  selectedDeviceMediaIds = d.media_ids || [];
   document.getElementById('detail').style.display = 'block';
   document.getElementById('detailTitle').textContent = `${d.name} (${d.device_id})`;
   document.getElementById('configText').value = '';
+  document.getElementById('mediaMode').value = d.media_sync_mode || 'replace';
+  renderDeviceMediaList();
   loadDevices();
+}
+
+function renderDeviceMediaList() {
+  const container = document.getElementById('deviceMediaList');
+  container.innerHTML = '';
+  for (const m of mediaLibrary) {
+    const label = document.createElement('label');
+    const checked = selectedDeviceMediaIds.includes(m.id);
+    label.innerHTML = `<input type="checkbox" value="${m.id}" ${checked ? 'checked' : ''}> ${m.filename} (${fmtBytes(m.size)})`;
+    container.appendChild(label);
+  }
+  if (mediaLibrary.length === 0) {
+    container.innerHTML = '<span class="muted">No media uploaded yet — see the library below.</span>';
+  }
+}
+
+function fmtBytes(n) {
+  if (n == null) return '';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(1)} ${units[i]}`;
+}
+
+async function loadMediaLibrary() {
+  try {
+    mediaLibrary = await api('/api/media');
+    const rows = document.getElementById('mediaLibraryRows');
+    rows.innerHTML = '';
+    for (const m of mediaLibrary) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td>${m.filename}</td>
+        <td>${fmtBytes(m.size)}</td>
+        <td class="muted">${new Date(m.uploaded_at).toLocaleString()}</td>
+        <td><button data-delete-media="${m.id}">Delete</button></td>
+      `;
+      rows.appendChild(tr);
+    }
+    rows.querySelectorAll('[data-delete-media]').forEach(btn => {
+      btn.onclick = async () => {
+        if (!confirm(`Delete "${btn.closest('tr').children[0].textContent}" from the library?`)) return;
+        await api(`/api/media/${btn.dataset.deleteMedia}`, { method: 'DELETE' });
+        loadMediaLibrary();
+      };
+    });
+    if (selectedDeviceId) renderDeviceMediaList();
+  } catch (e) {
+    setMsg('topMsg', 'error loading media: ' + e.message);
+  }
+}
+
+async function loadPairings() {
+  try {
+    const pairings = await api('/api/pairing');
+    const section = document.getElementById('pairingSection');
+    const rows = document.getElementById('pairingRows');
+    rows.innerHTML = '';
+    for (const p of pairings) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td><strong>${p.code}</strong></td>
+        <td>${p.name_hint || ''}</td>
+        <td class="muted">${new Date(p.created_at).toLocaleString()}</td>
+        <td class="muted">${new Date(p.expires_at).toLocaleString()}</td>
+        <td>
+          <button data-approve="${p.pairing_id}">Approve</button>
+          <button data-deny="${p.pairing_id}">Deny</button>
+        </td>
+      `;
+      rows.appendChild(tr);
+    }
+    section.style.display = pairings.length ? 'block' : 'none';
+    rows.querySelectorAll('[data-approve]').forEach(btn => {
+      btn.onclick = async () => {
+        const name = prompt('Device name?', '');
+        await api(`/api/pairing/${btn.dataset.approve}/approve`, {
+          method: 'POST', body: JSON.stringify({ name: name || null }),
+        });
+        loadPairings();
+        loadDevices();
+      };
+    });
+    rows.querySelectorAll('[data-deny]').forEach(btn => {
+      btn.onclick = async () => {
+        await api(`/api/pairing/${btn.dataset.deny}/deny`, { method: 'POST', body: '{}' });
+        loadPairings();
+      };
+    });
+  } catch (e) {
+    // admin key probably not set yet - stay quiet, loadDevices already reports it
+  }
 }
 
 async function sendCommand(action, payload) {
@@ -202,9 +342,53 @@ document.getElementById('saveConfig').onclick = async () => {
   }
 };
 
-document.getElementById('refresh').onclick = loadDevices;
+document.getElementById('saveMediaAssignment').onclick = async () => {
+  if (!selectedDeviceId) return;
+  const mediaIds = Array.from(document.querySelectorAll('#deviceMediaList input[type=checkbox]:checked'))
+    .map(cb => parseInt(cb.value, 10));
+  const mode = document.getElementById('mediaMode').value;
+  setMsg('detailMsg', 'saving media assignment...');
+  try {
+    await api(`/api/devices/${selectedDeviceId}/media`, {
+      method: 'PUT',
+      body: JSON.stringify({ media_ids: mediaIds, mode }),
+    });
+    selectedDeviceMediaIds = mediaIds;
+    setMsg('detailMsg', 'media assignment saved');
+  } catch (e) {
+    setMsg('detailMsg', 'error: ' + e.message);
+  }
+};
+
+document.getElementById('syncMediaNow').onclick = () => sendCommand('sync_media', null);
+
+document.getElementById('mediaUploadBtn').onclick = async () => {
+  const input = document.getElementById('mediaUploadInput');
+  if (!input.files.length) return;
+  const formData = new FormData();
+  formData.append('file', input.files[0]);
+  setMsg('topMsg', 'uploading...');
+  try {
+    const res = await fetch('/api/media', {
+      method: 'POST',
+      headers: { 'X-Admin-Key': localStorage.getItem('admin_key') || '' },
+      body: formData,
+    });
+    if (!res.ok) throw new Error(await res.text());
+    input.value = '';
+    setMsg('topMsg', 'uploaded');
+    loadMediaLibrary();
+  } catch (e) {
+    setMsg('topMsg', 'upload error: ' + e.message);
+  }
+};
+
+document.getElementById('refresh').onclick = () => { loadDevices(); loadMediaLibrary(); loadPairings(); };
 loadDevices();
+loadMediaLibrary();
+loadPairings();
 setInterval(loadDevices, 5000);
+setInterval(loadPairings, 5000);
 </script>
 </body>
 </html>

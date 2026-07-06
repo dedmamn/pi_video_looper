@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from .db import init_db
-from .routers import agent_ws, devices
+from .routers import agent_ws, devices, media, pairing
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static')
 
@@ -12,6 +12,8 @@ app = FastAPI(title='pi_video_looper management server')
 
 app.include_router(agent_ws.router)
 app.include_router(devices.router)
+app.include_router(media.router)
+app.include_router(pairing.router)
 
 
 @app.on_event('startup')

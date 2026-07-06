@@ -2,9 +2,10 @@ import asyncio
 import json
 import uuid
 from datetime import datetime
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 from sqlmodel import Session, select
 
 from ..config import COMMAND_TIMEOUT_SECONDS
@@ -13,6 +14,11 @@ from ..models import CommandLog, Device
 from ..schemas import CommandRequest, ConfigSetRequest
 from ..security import verify_admin_key
 from ..ws_manager import manager
+
+
+class MediaAssignmentRequest(BaseModel):
+    media_ids: List[int]
+    mode: str = 'replace'
 
 router = APIRouter(prefix='/api/devices', dependencies=[Depends(verify_admin_key)])
 
@@ -30,6 +36,8 @@ def _device_out(device: Device) -> Dict[str, Any]:
         'is_online': manager.is_online(device.device_id),
         'last_seen': device.last_seen.isoformat() if device.last_seen else None,
         'created_at': device.created_at.isoformat(),
+        'media_ids': json.loads(device.media_ids) if device.media_ids else [],
+        'media_sync_mode': device.media_sync_mode or 'replace',
     }
 
 
@@ -120,6 +128,21 @@ async def send_command(device_id: str, request: CommandRequest):
         session.commit()
 
     return {'command_id': command_id, 'success': outcome['success'], 'result': outcome['result']}
+
+
+@router.put('/{device_id}/media')
+def set_device_media(device_id: str, request: MediaAssignmentRequest):
+    if request.mode not in ('replace', 'add'):
+        raise HTTPException(status_code=422, detail='mode must be "replace" or "add"')
+    with Session(engine) as session:
+        device = session.exec(select(Device).where(Device.device_id == device_id)).first()
+        if device is None:
+            raise HTTPException(status_code=404, detail='device not found')
+        device.media_ids = json.dumps(request.media_ids)
+        device.media_sync_mode = request.mode
+        session.add(device)
+        session.commit()
+    return {'media_ids': request.media_ids, 'mode': request.mode}
 
 
 @router.get('/{device_id}/config')

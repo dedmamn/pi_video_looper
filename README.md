@@ -22,17 +22,18 @@ web dashboard using the FastAPI management server in [server/](server/README.md)
 Each Pi runs a `video_looper_agent` service (installed by `install.sh`, disabled
 by default) that connects out to the server and lets you see whether a device
 is online, its current file/uptime/free disk space, send playback control
-commands (skip/back/pause/stop/system reboot/restart), and remotely view or
-edit `video_looper.ini`. To enable it:
+commands (skip/back/pause/stop/system reboot/restart), remotely view or edit
+`video_looper.ini`, and sync a set of assigned video files down to the device
+from a media library on the server. To enable it:
 
 1. Run the server: see [server/README.md](server/README.md) for setup.
 2. On each Pi, fill in the `[remote]` section of `/boot/video_looper.ini`
-   (`enabled = true`, `server_url`, `enrollment_token`) and restart, or run
+   (`enabled = true`, `server_url`, and either `enrollment_token` or
+   `pairing_mode = true`) and restart, or run
    `sudo supervisorctl restart video_looper_agent`.
 
 No inbound access to the Pi is required - it only makes an outbound
-WebSocket connection to the server. Remote video file upload/sync is not
-part of this yet.
+WebSocket connection to the server.
 
 ## Changelog
 #### new in v1.0.21 
