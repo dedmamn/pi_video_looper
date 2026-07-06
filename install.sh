@@ -50,6 +50,7 @@ echo "Configuring video_looper to run on start..."
 echo "==========================================="
 
 cp ./assets/video_looper.conf /etc/supervisor/conf.d/
+cp ./assets/video_looper_agent.conf /etc/supervisor/conf.d/
 
 service supervisor restart
 

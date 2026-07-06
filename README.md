@@ -16,6 +16,25 @@ Download firmware files from [here](https://github.com/raspberrypi/firmware/arch
 For a detailed tutorial visit: <https://learn.adafruit.com/raspberry-pi-video-looper/installation>  
 There are also pre-compiled images available from <https://videolooper.de> (but they might not always contain the latest version of pi_video_looper)
 
+## Remote management
+You can centrally monitor and control a fleet of pi_video_looper devices from a
+web dashboard using the FastAPI management server in [server/](server/README.md).
+Each Pi runs a `video_looper_agent` service (installed by `install.sh`, disabled
+by default) that connects out to the server and lets you see whether a device
+is online, its current file/uptime/free disk space, send playback control
+commands (skip/back/pause/stop/system reboot/restart), remotely view or edit
+`video_looper.ini`, and sync a set of assigned video files down to the device
+from a media library on the server. To enable it:
+
+1. Run the server: see [server/README.md](server/README.md) for setup.
+2. On each Pi, fill in the `[remote]` section of `/boot/video_looper.ini`
+   (`enabled = true`, `server_url`, and either `enrollment_token` or
+   `pairing_mode = true`) and restart, or run
+   `sudo supervisorctl restart video_looper_agent`.
+
+No inbound access to the Pi is required - it only makes an outbound
+WebSocket connection to the server.
+
 ## Changelog
 #### new in v1.0.21 
  - Playlist files (m3u) can be triggered from GPIO
